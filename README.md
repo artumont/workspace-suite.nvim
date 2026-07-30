@@ -34,9 +34,14 @@ use {
 
 ## Features
 
-- **Create** `.code-workspace` files interactively or by importing from currently open tabs
+- **Create** `.code-workspace` files from open tabs or interactive folder picker
+- **Edit** active workspace folders without editing JSON by hand
 - **Open** workspace files with a Telescope picker (or `vim.ui.select` fallback) — multi-select folders, open all, or open one
 - **Sessions** — auto-save and auto-load buffer lists (+ cursor positions) when a workspace file exists at the project root
+
+### Interactive folder picker
+
+`Tab` toggles current folder. `Enter` opens current folder or continues on an action. `Esc` cancels. Picker uses standard Neovim highlight groups, so colors follow current colorscheme.
 
 ## Configuration
 
@@ -68,6 +73,7 @@ require("workspace-suite").setup({
 | ------------------------ | ------------------------------------------------------------------ |
 | `:WorkspaceCreate`       | Create a `.code-workspace` file (import from tabs or add manually) |
 | `:WorkspaceOpen`         | Discover and open a workspace file, pick folders to open as tabs   |
+| `:WorkspaceEdit`         | Add or remove folders in active workspace file                     |
 | `:WorkspaceSessionSave`  | Manually save the current buffer session                           |
 | `:WorkspaceSessionLoad`  | Manually load a saved buffer session                               |
 | `:WorkspaceSessionDelete`| Delete the saved session for this workspace root                   |

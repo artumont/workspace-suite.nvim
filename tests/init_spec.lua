@@ -43,4 +43,22 @@ describe("workspace-suite init", function()
     assert.is_not_nil(cmds.WorkspaceSessionLoad)
     assert.is_not_nil(cmds.WorkspaceSessionDelete)
   end)
+
+  it("should toggle folders in interactive picker", function()
+    local root = vim.fn.tempname()
+    vim.fn.mkdir(root .. "/folder", "p")
+
+    ws._show_folder_picker({ root = root, on_confirm = function() end })
+    local keys = vim.api.nvim_replace_termcodes("j<Tab>", true, false, true)
+    vim.api.nvim_feedkeys(keys, "x", false)
+    vim.wait(50)
+
+    local lines = vim.api.nvim_buf_get_lines(0, 0, -1, false)
+    local selected = vim.tbl_contains(lines, "  [x] folder")
+    vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Esc>", true, false, true), "x", false)
+    vim.wait(50)
+    vim.fn.delete(root, "rf")
+
+    assert.is_true(selected)
+  end)
 end)

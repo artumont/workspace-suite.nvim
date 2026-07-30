@@ -264,13 +264,15 @@ end
 ---@field workspace_file? string
 ---@field on_confirm fun(selected: table[])
 ---@field items PickerItem[]
+---@field item_lines integer[] Buffer row for each item
 ---@field cursor integer
 ---@field win integer|nil
 ---@field buf integer|nil
----@field _mapped boolean|nil
 
 --- Active picker state (nil when no picker open)
 local picker_state = nil ---@type PickerState|nil
+local picker_namespace = vim.api.nvim_create_namespace("workspace-suite-folder-picker")
+local picker_redraw
 
 --- Close the interactive picker.
 local function picker_close()
@@ -285,14 +287,26 @@ local function picker_close()
   end
 end
 
---- Move cursor by delta.
+--- Move cursor by delta, skipping visual separators.
 ---@param delta integer
 local function picker_move(delta)
   local ps = picker_state
   if not ps then return end
-  ps.cursor = math.max(1, math.min(#ps.items, ps.cursor + delta))
-  local row = math.min(ps.cursor + 3, vim.api.nvim_buf_line_count(ps.buf))
-  pcall(vim.api.nvim_win_set_cursor, ps.win, { row, 2 })
+
+  local cursor = ps.cursor
+  while true do
+    local next_cursor = math.max(1, math.min(#ps.items, cursor + delta))
+    if next_cursor == cursor or ps.items[next_cursor].type ~= "sep" then
+      ps.cursor = next_cursor
+      break
+    end
+    cursor = next_cursor
+  end
+
+  local row = ps.item_lines[ps.cursor]
+  if row then
+    pcall(vim.api.nvim_win_set_cursor, ps.win, { row, 2 })
+  end
 end
 
 --- Toggle selection on current directory item.
@@ -399,7 +413,7 @@ local function picker_build_items(cwd, selected)
   table.sort(dirs)
   for _, name in ipairs(dirs) do
     local abs = cwd .. "/" .. name
-    if vim.fn.isdirectory(abs) == 1 then
+    if not name:match("^%.") and vim.fn.isdirectory(abs) == 1 then
       table.insert(items, {
         type = "dir",
         name = name,
@@ -423,8 +437,8 @@ local function picker_build_items(cwd, selected)
   return items
 end
 
---- Redraw the picker floating window.
-local function picker_redraw()
+--- Redraw the picker floating window using active colorscheme highlights.
+picker_redraw = function()
   local ps = picker_state
   if not ps then return end
 
@@ -432,47 +446,73 @@ local function picker_redraw()
   ps.cursor = math.min(ps.cursor, #ps.items)
   if ps.cursor < 1 then ps.cursor = 1 end
 
-  local width = math.max(60, math.floor(vim.o.columns * 0.7))
-  local content_height = #ps.items + 5
-  local height = math.min(content_height, vim.o.lines - 4)
-  local row = math.floor((vim.o.lines - height) / 2)
-  local col = math.floor((vim.o.columns - width) / 2)
+  local max_width = math.max(20, vim.o.columns - 4)
+  local width = math.min(max_width, math.max(58, math.floor(vim.o.columns * 0.65)))
   local sep = string.rep("─", width - 2)
-
-  -- Build display lines
   local lines = {} ---@type string[]
-  table.insert(lines, " " .. (ps.mode == "edit" and "Edit workspace folders" or "Add workspace folders"))
-  table.insert(lines, " " .. ps.cwd)
-  table.insert(lines, sep)
+  local highlights = {}
+  ps.item_lines = {}
+
+  local function append(text, group)
+    table.insert(lines, text)
+    if group then
+      table.insert(highlights, { group = group, line = #lines - 1, start_col = 0, end_col = -1 })
+    end
+    return #lines
+  end
+
+  local heading = ps.mode == "edit" and "Manage workspace folders" or "Select workspace folders"
+  append("  " .. heading, "FloatTitle")
+  append("  " .. ps.cwd, "Comment")
+  append(sep, "FloatBorder")
 
   for i, item in ipairs(ps.items) do
-    local prefix = i == ps.cursor and "▸ " or "  "
     if item.type == "sep" then
-      table.insert(lines, sep)
+      ps.item_lines[i] = append(sep, "FloatBorder")
     elseif item.type == "up" then
-      table.insert(lines, prefix .. "⬆  " .. item.display)
+      ps.item_lines[i] = append("  ..  Parent directory", "Directory")
     elseif item.type == "dir" then
-      local mark = item.checked and "✓" or " "
-      table.insert(lines, prefix .. "[" .. mark .. "] " .. item.name)
+      local mark = item.checked and "x" or " "
+      local line = "  [" .. mark .. "] " .. item.name
+      ps.item_lines[i] = append(line)
+      local group = item.checked and "String" or "Directory"
+      table.insert(highlights, { group = group, line = #lines - 1, start_col = 2, end_col = -1 })
     elseif item.type == "manual" then
-      table.insert(lines, "")
-      table.insert(lines, prefix .. "+  " .. item.display)
+      append("")
+      ps.item_lines[i] = append("  +  Add folder by path", "Special")
     elseif item.type == "confirm" then
-      table.insert(lines, "")
-      table.insert(lines, prefix .. "●  " .. item.display)
+      ps.item_lines[i] = append("  >  " .. item.display, "Function")
     end
   end
 
-  table.insert(lines, sep)
-  table.insert(lines, " <Tab> toggle  <CR> enter dir / confirm  <Esc>/q cancel")
+  append(sep, "FloatBorder")
+  append("  Tab toggle selection   Enter open / continue   Esc cancel", "Comment")
 
-  vim.api.nvim_buf_set_lines(ps.buf, 0, -1, false, lines)
-  vim.bo[ps.buf].modifiable = false
+  local max_height = math.max(8, vim.o.lines - 4)
+  local height = math.min(math.max(#lines, 9), max_height)
+  local row = math.floor((vim.o.lines - height) / 2)
+  local col = math.floor((vim.o.columns - width) / 2)
+
+  vim.bo[ps.buf].modifiable = true
   vim.bo[ps.buf].buftype = "nofile"
   vim.bo[ps.buf].bufhidden = "wipe"
+  vim.api.nvim_buf_set_lines(ps.buf, 0, -1, false, lines)
+  vim.api.nvim_buf_clear_namespace(ps.buf, picker_namespace, 0, -1)
+  for _, highlight in ipairs(highlights) do
+    vim.api.nvim_buf_add_highlight(
+      ps.buf, picker_namespace, highlight.group, highlight.line, highlight.start_col, highlight.end_col
+    )
+  end
+  vim.bo[ps.buf].modifiable = false
 
   if ps.win and vim.api.nvim_win_is_valid(ps.win) then
-    vim.api.nvim_win_set_config(ps.win, { width = width, height = height, row = row, col = col })
+    vim.api.nvim_win_set_config(ps.win, {
+      relative = "editor",
+      width = width,
+      height = height,
+      row = row,
+      col = col,
+    })
   else
     ps.win = vim.api.nvim_open_win(ps.buf, true, {
       relative = "editor",
@@ -482,13 +522,24 @@ local function picker_redraw()
       col = col,
       style = "minimal",
       border = "rounded",
-      title = (ps.mode == "edit" and " Edit Workspace " or " Add Folders "),
+      title = ps.mode == "edit" and " Edit Workspace " or " Add Folders ",
       title_pos = "center",
     })
   end
 
-  local cursor_row = math.min(ps.cursor + 3, #lines)
-  pcall(vim.api.nvim_win_set_cursor, ps.win, { cursor_row, 2 })
+  -- Standard highlight groups inherit active colorscheme colors.
+  vim.wo[ps.win].cursorline = true
+  vim.wo[ps.win].cursorlineopt = "line"
+  vim.wo[ps.win].winhighlight = "Normal:NormalFloat,NormalNC:NormalFloat,EndOfBuffer:NormalFloat,CursorLine:Visual"
+  vim.wo[ps.win].number = false
+  vim.wo[ps.win].relativenumber = false
+  vim.wo[ps.win].signcolumn = "no"
+  vim.wo[ps.win].wrap = false
+
+  local cursor_row = ps.item_lines[ps.cursor]
+  if cursor_row then
+    pcall(vim.api.nvim_win_set_cursor, ps.win, { cursor_row, 2 })
+  end
 end
 
 --- Open the interactive folder picker.
