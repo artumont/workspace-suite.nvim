@@ -61,4 +61,18 @@ describe("workspace-suite init", function()
 
     assert.is_true(selected)
   end)
+
+  it("should choose creation method from themed picker", function()
+    local root = vim.fn.tempname()
+    local original = ws._create_from_tabs
+    local selected_root = nil
+    ws._create_from_tabs = function(path) selected_root = path end
+
+    ws._show_creation_method_picker(root)
+    vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<CR>", true, false, true), "x", false)
+    vim.wait(50)
+    ws._create_from_tabs = original
+
+    assert.are.equal(root, selected_root)
+  end)
 end)

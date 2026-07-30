@@ -184,21 +184,7 @@ end
 --- Create a `.code-workspace` file.
 --- Offers to import from currently open tabs or add folders interactively.
 function M.create_workspace()
-  local root = utils.find_root()
-
-  vim.ui.select({ "Import from open tabs", "Add folders manually" }, {
-    prompt = "Workspace creation method:",
-  }, function(choice)
-    if not choice then
-      return
-    end
-
-    if choice == "Import from open tabs" then
-      M._create_from_tabs(root)
-    else
-      M._create_manually(root)
-    end
-  end)
+  M._show_creation_method_picker(utils.find_root())
 end
 
 --- Create workspace from open tabs.
@@ -557,7 +543,6 @@ function M._show_folder_picker(opts)
   ps.on_confirm = opts.on_confirm
   ps.items = {}
   ps.cursor = 1
-  ps._mapped = false
 
   -- Create the buffer
   ps.buf = vim.api.nvim_create_buf(false, true)
@@ -581,6 +566,106 @@ function M._show_folder_picker(opts)
 
   picker_state = ps
   picker_redraw()
+end
+
+--- Show workspace creation methods in a float matching the folder picker.
+---@param root string Project root
+function M._show_creation_method_picker(root)
+  local choices = {
+    { label = "Import folders from open tabs", action = M._create_from_tabs },
+    { label = "Browse folders manually", action = M._create_manually },
+  }
+  local cursor = 1
+  local buf = vim.api.nvim_create_buf(false, true)
+  local win = nil
+  local namespace = vim.api.nvim_create_namespace("workspace-suite-creation-picker")
+
+  local function close()
+    if win and vim.api.nvim_win_is_valid(win) then
+      vim.api.nvim_win_close(win, true)
+    end
+    if vim.api.nvim_buf_is_valid(buf) then
+      vim.api.nvim_buf_delete(buf, { force = true })
+    end
+  end
+
+  local function set_cursor()
+    if win and vim.api.nvim_win_is_valid(win) then
+      vim.api.nvim_win_set_cursor(win, { cursor + 3, 2 })
+    end
+  end
+
+  local function move(delta)
+    cursor = math.max(1, math.min(#choices, cursor + delta))
+    set_cursor()
+  end
+
+  local function choose()
+    local choice = choices[cursor]
+    close()
+    choice.action(root)
+  end
+
+  local function map(lhs, callback)
+    vim.keymap.set("n", lhs, callback, { buffer = buf, silent = true, nowait = true })
+  end
+
+  map("j", function() move(1) end)
+  map("k", function() move(-1) end)
+  map("<Down>", function() move(1) end)
+  map("<Up>", function() move(-1) end)
+  map("<CR>", choose)
+  map("<Esc>", close)
+  map("q", close)
+
+  local max_width = math.max(20, vim.o.columns - 4)
+  local width = math.min(max_width, math.max(58, math.floor(vim.o.columns * 0.65)))
+  local sep = string.rep("─", width - 2)
+  local lines = {
+    "  Create workspace",
+    "  " .. root,
+    sep,
+    "  Import folders from open tabs",
+    "  Browse folders manually",
+    sep,
+    "  Enter choose   Esc cancel",
+  }
+  local height = #lines
+  local row = math.floor((vim.o.lines - height) / 2)
+  local col = math.floor((vim.o.columns - width) / 2)
+
+  vim.bo[buf].buftype = "nofile"
+  vim.bo[buf].bufhidden = "wipe"
+  vim.bo[buf].modifiable = true
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  vim.api.nvim_buf_add_highlight(buf, namespace, "FloatTitle", 0, 0, -1)
+  vim.api.nvim_buf_add_highlight(buf, namespace, "Comment", 1, 0, -1)
+  vim.api.nvim_buf_add_highlight(buf, namespace, "FloatBorder", 2, 0, -1)
+  vim.api.nvim_buf_add_highlight(buf, namespace, "Special", 3, 2, -1)
+  vim.api.nvim_buf_add_highlight(buf, namespace, "Directory", 4, 2, -1)
+  vim.api.nvim_buf_add_highlight(buf, namespace, "FloatBorder", 5, 0, -1)
+  vim.api.nvim_buf_add_highlight(buf, namespace, "Comment", 6, 0, -1)
+  vim.bo[buf].modifiable = false
+
+  win = vim.api.nvim_open_win(buf, true, {
+    relative = "editor",
+    width = width,
+    height = height,
+    row = row,
+    col = col,
+    style = "minimal",
+    border = "rounded",
+    title = " Create Workspace ",
+    title_pos = "center",
+  })
+  vim.wo[win].cursorline = true
+  vim.wo[win].cursorlineopt = "line"
+  vim.wo[win].winhighlight = "Normal:NormalFloat,NormalNC:NormalFloat,EndOfBuffer:NormalFloat,CursorLine:Visual"
+  vim.wo[win].number = false
+  vim.wo[win].relativenumber = false
+  vim.wo[win].signcolumn = "no"
+  vim.wo[win].wrap = false
+  set_cursor()
 end
 
 --- Create workspace by manually picking folders.
