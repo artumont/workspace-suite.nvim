@@ -57,6 +57,10 @@ function M.setup(opts)
     M.open_workspace()
   end, { desc = "Open a .code-workspace file and pick folders" })
 
+  vim.api.nvim_create_user_command("WorkspaceEdit", function()
+    M.edit_workspace()
+  end, { desc = "Edit the current workspace file — add/remove folders" })
+
   vim.api.nvim_create_user_command("WorkspaceSessionSave", function()
     M.save_session()
   end, { desc = "Save the current buffer session" })
@@ -241,50 +245,321 @@ function M._create_from_tabs(root)
   end)
 end
 
---- Create workspace by manually entering folder paths.
----@param root string Project root
-function M._create_manually(root)
-  local folders = {}
+-- ────────────────────────────────────────────────────────────────
+-- Interactive folder picker (multi-select)
+-- ────────────────────────────────────────────────────────────────
 
-  local function ask_folder()
-    vim.ui.input({
-      prompt = ("Folder #%d (empty to finish): "):format(#folders + 1),
-      completion = "dir",
-    }, function(input)
-      if not input or input == "" then
-        if #folders == 0 then
-          vim.notify("[workspace-suite] no folders added, aborting", vim.log.levels.WARN)
-          return
-        end
-        -- Finished collecting; ask for filename
-        M._finish_manual_create(root, folders)
-        return
-      end
+---@class PickerItem
+---@field type "dir"|"up"|"manual"|"confirm"|"sep"
+---@field name? string
+---@field path? string
+---@field checked? boolean
+---@field display? string
 
-      -- Resolve path
-      local abs = vim.fn.fnamemodify(input, ":p"):gsub("/$", "")
-      if vim.fn.isdirectory(abs) ~= 1 then
-        vim.notify("[workspace-suite] not a directory: " .. abs, vim.log.levels.WARN)
-      else
-        table.insert(folders, {
-          name = vim.fn.fnamemodify(abs, ":t"),
-          path = utils.make_relative(root, abs),
-        })
-        vim.notify(("[workspace-suite] added: %s"):format(abs), vim.log.levels.INFO)
-      end
+---@class PickerState
+---@field root string
+---@field cwd string
+---@field selected table<string, {name:string, path:string}>
+---@field mode "create"|"edit"
+---@field workspace_file? string
+---@field on_confirm fun(selected: table[])
+---@field items PickerItem[]
+---@field cursor integer
+---@field win integer|nil
+---@field buf integer|nil
+---@field _mapped boolean|nil
 
-      -- Ask for more
-      vim.defer_fn(ask_folder, 50)
-    end)
+--- Active picker state (nil when no picker open)
+local picker_state = nil ---@type PickerState|nil
+
+--- Close the interactive picker.
+local function picker_close()
+  local ps = picker_state
+  if not ps then return end
+  picker_state = nil
+  if ps.win and vim.api.nvim_win_is_valid(ps.win) then
+    vim.api.nvim_win_close(ps.win, true)
   end
-
-  ask_folder()
+  if ps.buf and vim.api.nvim_buf_is_valid(ps.buf) then
+    vim.api.nvim_buf_delete(ps.buf, { force = true })
+  end
 end
 
---- Finish manual workspace creation by asking for a filename.
+--- Move cursor by delta.
+---@param delta integer
+local function picker_move(delta)
+  local ps = picker_state
+  if not ps then return end
+  ps.cursor = math.max(1, math.min(#ps.items, ps.cursor + delta))
+  local row = math.min(ps.cursor + 3, vim.api.nvim_buf_line_count(ps.buf))
+  pcall(vim.api.nvim_win_set_cursor, ps.win, { row, 2 })
+end
+
+--- Toggle selection on current directory item.
+local function picker_toggle()
+  local ps = picker_state
+  if not ps then return end
+  local item = ps.items[ps.cursor]
+  if not item or item.type ~= "dir" then return end
+
+  if ps.selected[item.path] then
+    ps.selected[item.path] = nil
+    item.checked = false
+  else
+    ps.selected[item.path] = { name = item.name, path = item.path }
+    item.checked = true
+  end
+
+  picker_redraw()
+end
+
+--- Activate current item (Enter key).
+local function picker_activate()
+  local ps = picker_state
+  if not ps then return end
+  local item = ps.items[ps.cursor]
+  if not item then return end
+
+  if item.type == "dir" then
+    -- Navigate into directory
+    local abs = item.path
+    if vim.fn.isdirectory(abs) == 1 then
+      ps.cwd = abs
+      ps.cursor = 1
+      picker_redraw()
+    end
+  elseif item.type == "up" then
+    ps.cwd = item.path
+    ps.cursor = 1
+    picker_redraw()
+  elseif item.type == "manual" then
+    -- Temporarily close picker, ask for path, reopen
+    picker_close()
+    vim.ui.input({
+      prompt = "Enter path: ",
+      completion = "dir",
+    }, function(input)
+      if input and input ~= "" then
+        local abs = vim.fn.fnamemodify(input, ":p"):gsub("/$", "")
+        if vim.fn.isdirectory(abs) ~= 1 then
+          vim.notify("[workspace-suite] not a directory: " .. abs, vim.log.levels.WARN)
+        else
+          local name = vim.fn.fnamemodify(abs, ":t")
+          ps.selected[abs] = { name = name, path = abs }
+          vim.notify(("[workspace-suite] added: %s"):format(abs), vim.log.levels.INFO)
+        end
+      end
+      -- Re-open (even on cancel, to show current state)
+      picker_state = ps
+      picker_redraw()
+    end)
+  elseif item.type == "confirm" then
+    local selected_list = {}
+    for _, v in pairs(ps.selected) do
+      table.insert(selected_list, v)
+    end
+    table.sort(selected_list, function(a, b) return a.name < b.name end)
+    picker_close()
+    if ps.on_confirm then
+      ps.on_confirm(selected_list)
+    end
+  end
+end
+
+--- Build item list for current cwd.
+---@param cwd string
+---@param selected table<string, {name:string, path:string}>
+---@return PickerItem[]
+local function picker_build_items(cwd, selected)
+  local items = {} ---@type PickerItem[]
+
+  -- Go-up entry
+  local parent = vim.fn.fnamemodify(cwd, ":h")
+  if parent ~= cwd then
+    table.insert(items, { type = "up", display = ".. (up)", path = parent })
+  end
+
+  -- Read subdirectories
+  local dirs = {}
+  local ok, scan = pcall(vim.fn.readdir, cwd)
+  if ok then
+    dirs = scan
+  else
+    -- Fallback: libuv scandir (works on all Neovim versions)
+    local handle = vim.loop.fs_scandir(cwd)
+    if handle then
+      while true do
+        local name = vim.loop.fs_scandir_next(handle)
+        if not name then break end
+        table.insert(dirs, name)
+      end
+    end
+  end
+
+  table.sort(dirs)
+  for _, name in ipairs(dirs) do
+    local abs = cwd .. "/" .. name
+    if vim.fn.isdirectory(abs) == 1 then
+      table.insert(items, {
+        type = "dir",
+        name = name,
+        path = abs,
+        checked = selected[abs] ~= nil,
+      })
+    end
+  end
+
+  -- Separator + actions
+  table.insert(items, { type = "sep" })
+  table.insert(items, { type = "manual", display = "Enter path manually..." })
+
+  local count = 0
+  for _ in pairs(selected) do count = count + 1 end
+  table.insert(items, {
+    type = "confirm",
+    display = "Confirm" .. (count > 0 and (" (" .. count .. " folder" .. (count > 1 and "s" or "") .. ")") or " (0 folders)"),
+  })
+
+  return items
+end
+
+--- Redraw the picker floating window.
+local function picker_redraw()
+  local ps = picker_state
+  if not ps then return end
+
+  ps.items = picker_build_items(ps.cwd, ps.selected)
+  ps.cursor = math.min(ps.cursor, #ps.items)
+  if ps.cursor < 1 then ps.cursor = 1 end
+
+  local width = math.max(60, math.floor(vim.o.columns * 0.7))
+  local content_height = #ps.items + 5
+  local height = math.min(content_height, vim.o.lines - 4)
+  local row = math.floor((vim.o.lines - height) / 2)
+  local col = math.floor((vim.o.columns - width) / 2)
+  local sep = string.rep("─", width - 2)
+
+  -- Build display lines
+  local lines = {} ---@type string[]
+  table.insert(lines, " " .. (ps.mode == "edit" and "Edit workspace folders" or "Add workspace folders"))
+  table.insert(lines, " " .. ps.cwd)
+  table.insert(lines, sep)
+
+  for i, item in ipairs(ps.items) do
+    local prefix = i == ps.cursor and "▸ " or "  "
+    if item.type == "sep" then
+      table.insert(lines, sep)
+    elseif item.type == "up" then
+      table.insert(lines, prefix .. "⬆  " .. item.display)
+    elseif item.type == "dir" then
+      local mark = item.checked and "✓" or " "
+      table.insert(lines, prefix .. "[" .. mark .. "] " .. item.name)
+    elseif item.type == "manual" then
+      table.insert(lines, "")
+      table.insert(lines, prefix .. "+  " .. item.display)
+    elseif item.type == "confirm" then
+      table.insert(lines, "")
+      table.insert(lines, prefix .. "●  " .. item.display)
+    end
+  end
+
+  table.insert(lines, sep)
+  table.insert(lines, " <Tab> toggle  <CR> enter dir / confirm  <Esc>/q cancel")
+
+  vim.api.nvim_buf_set_lines(ps.buf, 0, -1, false, lines)
+  vim.bo[ps.buf].modifiable = false
+  vim.bo[ps.buf].buftype = "nofile"
+  vim.bo[ps.buf].bufhidden = "wipe"
+
+  if ps.win and vim.api.nvim_win_is_valid(ps.win) then
+    vim.api.nvim_win_set_config(ps.win, { width = width, height = height, row = row, col = col })
+  else
+    ps.win = vim.api.nvim_open_win(ps.buf, true, {
+      relative = "editor",
+      width = width,
+      height = height,
+      row = row,
+      col = col,
+      style = "minimal",
+      border = "rounded",
+      title = (ps.mode == "edit" and " Edit Workspace " or " Add Folders "),
+      title_pos = "center",
+    })
+  end
+
+  local cursor_row = math.min(ps.cursor + 3, #lines)
+  pcall(vim.api.nvim_win_set_cursor, ps.win, { cursor_row, 2 })
+end
+
+--- Open the interactive folder picker.
+---@param opts {root:string, selected?:table, mode?:"create"|"edit", workspace_file?:string, on_confirm:fun(selected:table[])}
+function M._show_folder_picker(opts)
+  -- Close any existing picker
+  picker_close()
+
+  local ps = {} ---@type PickerState
+  ps.root = opts.root
+  ps.cwd = opts.root
+  ps.selected = opts.selected or {}
+  ps.mode = opts.mode or "create"
+  ps.workspace_file = opts.workspace_file
+  ps.on_confirm = opts.on_confirm
+  ps.items = {}
+  ps.cursor = 1
+  ps._mapped = false
+
+  -- Create the buffer
+  ps.buf = vim.api.nvim_create_buf(false, true)
+
+  -- Set up keymaps once
+  local function buf_map(mode, lhs, cb)
+    pcall(vim.api.nvim_buf_set_keymap, ps.buf, mode, lhs, "", {
+      noremap = true, silent = true, callback = cb,
+    })
+  end
+
+  buf_map("n", "j", function() picker_move(1) end)
+  buf_map("n", "k", function() picker_move(-1) end)
+  buf_map("n", "<Down>", function() picker_move(1) end)
+  buf_map("n", "<Up>", function() picker_move(-1) end)
+  buf_map("n", "<Tab>", picker_toggle)
+  buf_map("n", "<S-Tab>", function() picker_move(-1) end)
+  buf_map("n", "<CR>", picker_activate)
+  buf_map("n", "<Esc>", picker_close)
+  buf_map("n", "q", picker_close)
+
+  picker_state = ps
+  picker_redraw()
+end
+
+--- Create workspace by manually picking folders.
+---@param root string Project root
+function M._create_manually(root)
+  M._show_folder_picker({
+    root = root,
+    selected = {},
+    mode = "create",
+    on_confirm = function(selected_list)
+      if #selected_list == 0 then
+        vim.notify("[workspace-suite] no folders selected, aborting", vim.log.levels.WARN)
+        return
+      end
+      local folders = {}
+      for _, sel in ipairs(selected_list) do
+        table.insert(folders, {
+          name = sel.name,
+          path = utils.make_relative(root, sel.path),
+        })
+      end
+      M._finish_workspace_create(root, folders)
+    end,
+  })
+end
+
+--- Finish workspace creation by asking for a filename.
 ---@param root string
 ---@param folders table[]
-function M._finish_manual_create(root, folders)
+function M._finish_workspace_create(root, folders)
   vim.ui.input({
     prompt = "Workspace filename (relative to " .. root .. "): ",
     default = vim.fn.fnamemodify(root, ":t") .. ".code-workspace",
@@ -292,11 +567,9 @@ function M._finish_manual_create(root, folders)
     if not name or name == "" then
       return
     end
-
     if not name:match("%.code%-workspace$") then
       name = name .. ".code-workspace"
     end
-
     local filepath = root .. "/" .. name
     local data = { folders = folders, settings = {} }
     local ok, err = utils.write_json(filepath, data)
@@ -532,6 +805,66 @@ local function pick_workspace_file(files, callback)
     })
     :find()
 end
+
+-- ────────────────────────────────────────────────────────────────
+-- Edit workspace
+-- ────────────────────────────────────────────────────────────────
+
+--- Edit the current workspace: open the interactive picker with existing
+--- folders pre-selected, then save changes back to the workspace file.
+function M.edit_workspace()
+  local ws_file = utils.find_active_workspace()
+  if not ws_file then
+    vim.notify("[workspace-suite] no active workspace file found", vim.log.levels.WARN)
+    return
+  end
+
+  local data, err = utils.read_json(ws_file)
+  if not data then
+    vim.notify("[workspace-suite] " .. (err or "read failed"), vim.log.levels.ERROR)
+    return
+  end
+
+  local ws_dir = vim.fn.fnamemodify(ws_file, ":p:h")
+  local selected = {}
+
+  for _, folder in ipairs(data.folders or {}) do
+    local abs = vim.fn.fnamemodify(ws_dir .. "/" .. folder.path, ":p"):gsub("/$", "")
+    if vim.fn.isdirectory(abs) == 1 then
+      selected[abs] = {
+        name = folder.name or vim.fn.fnamemodify(abs, ":t"),
+        path = abs,
+      }
+    end
+  end
+
+  M._show_folder_picker({
+    root = ws_dir,
+    selected = selected,
+    mode = "edit",
+    workspace_file = ws_file,
+    on_confirm = function(selected_list)
+      local folders = {}
+      for _, sel in ipairs(selected_list) do
+        table.insert(folders, {
+          name = sel.name,
+          path = utils.make_relative(ws_dir, sel.path),
+        })
+      end
+      data.folders = folders
+      local ok, werr = utils.write_json(ws_file, data)
+      if ok then
+        vim.notify("[workspace-suite] updated workspace: " .. ws_file, vim.log.levels.INFO)
+      else
+        vim.notify("[workspace-suite] " .. (werr or "write failed"), vim.log.levels.ERROR)
+      end
+    end,
+  })
+end
+
+-- ────────────────────────────────────────────────────────────────
+-- Open workspace
+-- ────────────────────────────────────────────────────────────────
 
 --- Open a workspace: discover workspace files, pick one (if multiple), then
 --- pick folders to open as tabs.
